@@ -1716,10 +1716,26 @@ function basenameSort(a: string, b: string): number {
 
 /** Build a `key → slug[]` index over a slug collection, or add the slugs to `idx`. Keys: raw/lower/slugified tail. */
 export function buildBasenameIndex(slugs: Iterable<string>, idx = new Map<string, string[]>()): Map<string, string[]> {
+  // Keep the usual one- or two-page buckets cheap. Only index membership
+  // for common names, and only for the duration of this build.
+  const crowded = new Map<string, Set<string> | null>();
   const addKey = (key: string, slug: string) => {
     const existing = idx.get(key);
-    if (existing) { if (!existing.includes(slug)) existing.push(slug); }
-    else idx.set(key, [slug]);
+    if (!existing) { idx.set(key, [slug]); return; }
+    // An incremental update often touches a large bucket only once.
+    if (existing.length < 32 || !crowded.has(key)) {
+      if (existing.length >= 32) crowded.set(key, null);
+      if (!existing.includes(slug)) existing.push(slug);
+      return;
+    }
+    let members = crowded.get(key);
+    if (!members) {
+      members = new Set(existing);
+      crowded.set(key, members);
+    }
+    if (members.has(slug)) return;
+    members.add(slug);
+    existing.push(slug);
   };
   for (const slug of slugs) {
     const tail = slug.includes('/') ? slug.slice(slug.lastIndexOf('/') + 1) : slug;

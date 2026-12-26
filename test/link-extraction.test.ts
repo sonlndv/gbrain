@@ -20,6 +20,15 @@ import {
 import type { BrainEngine } from '../src/core/engine.ts';
 import { targetTakesVerb } from '../src/core/link-target-roles.ts';
 
+test('common basenames stay unique across duplicate input and incremental additions', () => {
+  const paths = Array.from({ length: 80 }, (_, i) => `archive/${i}/Summary`);
+  const index = buildBasenameIndex([...paths, ...paths]);
+  buildBasenameIndex(['archive/1/Summary', 'new/summary', 'new/summary'], index);
+  expect(index.get('Summary')).toEqual(paths);
+  expect(index.get('summary')).toEqual([...paths, 'new/summary']);
+  expect(queryBasenameIndex(index, 'summary')[0]).toBe('new/summary');
+});
+
 // v0.27.1 cherry-3: image-to-page path-proximity heuristic.
 describe('imageOfCandidates', () => {
   test('proposes parallel-directory swap from photos/ to meetings/', () => {
