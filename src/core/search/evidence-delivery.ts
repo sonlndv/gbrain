@@ -508,27 +508,37 @@ function sliceToTokenCount(text: string, max: number, tokenizer: 'cl100k' | 'heu
 
 export { TIMELINE_SEPARATOR };
 
-/** Whitespace runs collapsed to one space, with a map back to original offsets. */
-function squeeze(text: string): { s: string; map: number[] } {
-  const parts: string[] = [];
-  const map: number[] = [];
-  let runStart = 0;
-  const WS = /\s+/g;
-  for (const m of text.matchAll(WS)) {
-    const at = m.index!;
-    if (at > runStart) {
-      parts.push(text.slice(runStart, at));
-      for (let i = runStart; i < at; i++) map.push(i);
+// A single ordinary space already has the desired form.
+const FOLD_WHITESPACE = /\s{2,}|[^\S ]/g;
+
+/** Only whitespace runs longer than one code unit change offsets. Record
+ * their starts in both coordinate systems, not a map entry per character. */
+function squeeze(text: string) {
+  const original: number[] = [];
+  const folded: number[] = [];
+  let removed = 0;
+  const s = text.replace(FOLD_WHITESPACE, (run, at: number) => {
+    if (run.length > 1) {
+      original.push(at);
+      folded.push(at - removed);
+      removed += run.length - 1;
     }
-    parts.push(' ');
-    map.push(at);
-    runStart = at + m[0].length;
+    return ' ';
+  });
+  original.push(text.length);
+  folded.push(s.length);
+  // At a run's first space its old offset still applies. The next run's
+  // start (or the end sentinel) includes all earlier contractions.
+  function shiftAt(positions: number[], at: number): number {
+    let lo = 0, hi = positions.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (positions[mid] < at) lo = mid + 1;
+      else hi = mid;
+    }
+    return original[lo] - folded[lo];
   }
-  if (runStart < text.length) {
-    parts.push(text.slice(runStart));
-    for (let i = runStart; i < text.length; i++) map.push(i);
-  }
-  return { s: parts.join(''), map };
+  return { s, original, folded, shiftAt };
 }
 
 /**
@@ -553,15 +563,17 @@ export function locateChunks(text: string, chunks: Array<{ id: number; chunk_ind
     }
     if (!fold) continue;
     body ??= squeeze(text);
-    const needle = squeeze(exact).s;
-    let lo = 0;
-    let hi = body.map.length;
-    while (lo < hi) { const mid = (lo + hi) >> 1; if (body.map[mid] < from) lo = mid + 1; else hi = mid; }
+    const needle = exact.replace(FOLD_WHITESPACE, ' ');
+    // `from` follows a non-whitespace character (the trimmed match start),
+    // so it never falls inside a collapsed run.
+    const lo = from - body.shiftAt(body.original, from);
     let sq = body.s.indexOf(needle, lo);
     if (sq < 0) sq = body.s.indexOf(needle);
     if (sq < 0) continue;
-    out.push({ id: c.id, chunk_index: c.chunk_index, start: body.map[sq], end: body.map[sq + needle.length - 1] + 1 });
-    from = body.map[sq] + 1;
+    const start = sq + body.shiftAt(body.folded, sq);
+    const last = sq + needle.length - 1;
+    out.push({ id: c.id, chunk_index: c.chunk_index, start, end: last + body.shiftAt(body.folded, last) + 1 });
+    from = start + 1;
   }
   return out;
 }
