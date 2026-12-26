@@ -80,6 +80,16 @@ function prose(r: () => number, paragraphs: number): string {
 const norm = (s: string) => s.replace(/\s+/g, ' ').trim();
 
 describe('page text and chunk location', () => {
+  test('folded hits preserve original offsets across repeated text, exact hits and wraparound', () => {
+    const first = 'café\t \nred', second = 'café\r\nred';
+    const body = `  ${first}   middle  ${second}\n`;
+    const chunks = ['café red', 'middle', 'café red', 'café red']
+      .map((chunk_text, chunk_index) => ({ id: chunk_index + 1, chunk_index, chunk_text }));
+    const spans = locateChunks(body, chunks);
+    expect(spans.map(s => body.slice(s.start, s.end))).toEqual([first, 'middle', second, first]);
+    expect(spans.map(s => s.start)).toEqual([2, body.indexOf('middle'), body.lastIndexOf('café'), 2]);
+  });
+
   test('every chunk the chunker cut is located in the body, even where it folded whitespace', () => {
     const r = rng(7);
     for (let doc = 0; doc < 25; doc++) {
