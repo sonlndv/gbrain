@@ -32,12 +32,14 @@ const OLD = Array.from({ length: 100 }, (_, i) => ({ tid: `17bb00000000a${String
 
 function gmail(account: string, opts: { fetchMs?: number; onThread?: (tid: string, n: number) => void | Promise<void>; rateLimit?: string; failList?: (after: number) => boolean } = {}) {
   const fetched: string[] = [];
+  const listings: string[] = [];
   const fetcher = async (url: string) => {
     const u = new URL(url);
     if (u.pathname.endsWith('/settings/sendAs')) return json({ sendAs: [] });
     if (u.pathname.endsWith('/users/me/profile')) return json({ emailAddress: account, historyId: '1000' });
     if (u.pathname.endsWith('/users/me/messages')) {
       const q = u.searchParams.get('q') ?? '';
+      listings.push(q);
       const after = Number(/after:(\d+)/.exec(q)?.[1] ?? 0);
       const before = Number(/before:(\d+)/.exec(q)?.[1] ?? Infinity);
       if (opts.failList?.(after)) return json({ error: { message: 'listing refused' } }, 400);
@@ -58,7 +60,7 @@ function gmail(account: string, opts: { fetchMs?: number; onThread?: (tid: strin
     }
     return json({ error: { message: 'unexpected fixture route' } }, 400);
   };
-  return { fetcher: withGoogleAccount(fetcher, account), fetched };
+  return { fetcher: withGoogleAccount(fetcher, account), fetched, listings };
 }
 
 async function gmailState(engine: BrainEngine, id: string): Promise<GmailState | undefined> {
@@ -267,11 +269,14 @@ test('#10473: a managed sweep rate limited inside its first batch moves the floo
     const f = await boundSource(engine, config);
     const cfg = parseGoogleSourceConfig(config, f.dir);
     const sweep = gmail(cfg.account, { rateLimit: OLD[3].tid });
-    expect((await runGoogleSync(engine, f.id, cfg, options, sweep.fetcher)).status).toBe('partial');
+    expect(await runGoogleSync(engine, f.id, cfg, { ...options, full: true }, sweep.fetcher)).toMatchObject({
+      status: 'partial', stopped_on: 'usage_limit',
+    });
+    // A bounded proof can still bank the floor; the unbounded --full delete listing must not run.
+    expect(sweep.listings.filter(q => !q.includes(' before:'))).toHaveLength(0);
     await settleConnectorWrites(engine, f.id);
     expect(await gmailState(engine, f.id)).toMatchObject({ gmail_backfill_done: false, gmail_backfill_floor_ms: OLD[2].ms });
-    expect(sweep.fetched.slice(0, 3)).toEqual(OLD.slice(0, 3).map(o => o.tid));
-    expect(sweep.fetched.filter(tid => tid !== OLD[3].tid)).toEqual(OLD.slice(0, 3).map(o => o.tid));
+    expect(sweep.fetched).toEqual([...OLD.slice(0, 3).map(o => o.tid), ...Array(7).fill(OLD[3].tid)]);
   }
 }), 120_000);
 
