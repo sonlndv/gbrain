@@ -1333,6 +1333,7 @@ async function runGoogleSyncInner(engine: BrainEngine, sourceId: string, cfg: Go
     }
 
     let gmailSweepOk = !activeServices.includes('gmail'); // gmail not active = not gating freshness
+    let gmailSkippedForQuota = gmailAccountProbeLimited;
     if (gmailAccountProbeLimited) log('[google] Gmail account probe stopped at a usage limit; the next sync resumes');
     else if (activeServices.includes('gmail')) {
       const stop = startHeartbeat(progress, 'gmail sweep');
@@ -1346,13 +1347,14 @@ async function runGoogleSyncInner(engine: BrainEngine, sourceId: string, cfg: Go
         // sweepGmail reports thread-level failures via its return value —
         // they exit through normal returns, not throws, and stamping
         // last_sync_at over them would blind the staleness gate (H1).
-        gmailSweepOk = !gmailSweep.limitStopped && await sweepGmail(gmailSweep, async () => {
+        gmailSkippedForQuota = gmailSweep.limitStopped;
+        gmailSweepOk = !gmailSkippedForQuota && await sweepGmail(gmailSweep, async () => {
           // #5581: current mail is complete but the backfill is not: bank freshness now, while the managed lease can still write.
           if (managed && summary.status !== 'partial' && !summary.limitStopped && !opts.signal?.aborted) {
             await saveGoogleState(deps, state, true, new Date(state.gmail_newest_ms ?? Date.now()).toISOString());
           }
         });
-        reached.add('gmail');
+        if (!gmailSkippedForQuota) reached.add('gmail');
         if (summary.ingestTiers) log(`[google] ingest tiers: ${Object.entries(summary.ingestTiers).map(([tier, n]) => `${tier}=${n}`).join(' ')}`);
         // A delete scan lists the whole window in one go; gbrain.io sources read by window and keep pages of deleted mail.
         if (opts.full && !gmail.supportsHistory) log('[google] --full delete reconcile skipped: this source reads mail through gbrain.io');
@@ -1369,6 +1371,11 @@ async function runGoogleSyncInner(engine: BrainEngine, sourceId: string, cfg: Go
       }
     }
 
+    // A profile/label limit bypassed all Gmail checkpoints. Commit completed
+    // services through the receipt barrier, never advancing mail freshness.
+    if (managed && gmailSkippedForQuota && reached.size > 0 && !opts.signal?.aborted) {
+      await saveGoogleState(deps, state);
+    }
     summary.pagesAffected = [...new Set(summary.pagesAffected)];
     const settled = new Set<GoogleService>([...reached, ...apiProblems.map((p) => p.service)]);
     const keptProblems = (state.api_access?.problems ?? []).filter((p) => !settled.has(p.service) && cfg.services.includes(p.service));

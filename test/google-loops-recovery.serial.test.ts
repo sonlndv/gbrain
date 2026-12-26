@@ -365,6 +365,54 @@ describe('Gmail sweep quota stops', () => {
     }
   }), 120_000);
 
+  test('Gmail profile quota saves other services’ tokens without marking mail fresh', async () => withEnv(env, async () => {
+    for (const engine of engines) {
+      const config = { ...googleConfig, g_services: 'gmail,calendar,contacts' };
+      const f = await source(engine, config);
+      const cfg = parseGoogleSourceConfig(config, f.dir);
+      const fetcher = withGoogleAccount(async url => {
+        const path = new URL(url).pathname;
+        if (path.endsWith('/settings/sendAs')) return json({ sendAs: [] });
+        if (path.endsWith('/users/me/profile')) return json({ error: { errors: [{ reason: 'userRateLimitExceeded' }] } }, 403, { 'retry-after': '0' });
+        if (path.endsWith('/events')) return json({ items: [], nextSyncToken: 'events-next' });
+        if (path.endsWith('/connections')) return json({ connections: [], nextSyncToken: 'people-next' });
+        if (path.endsWith('/contactGroups')) return json({ contactGroups: [] });
+        throw new Error(`unexpected route: ${path}`);
+      });
+      const stopped = await runGoogleSync(engine, f.id, cfg, options, fetcher);
+      expect(stopped).toMatchObject({ status: 'partial', stopped_on: 'usage_limit' });
+      expect(await googleState(engine, f, true)).toMatchObject({
+        calendar_sync_token: 'events-next', contacts_sync_token: 'people-next', gmail_history_id: null,
+      });
+      const [row] = await engine.executeRaw('SELECT last_sync_at FROM sources WHERE id=$1', [f.id]);
+      expect(row.last_sync_at).toBeNull();
+    }
+  }), 120_000);
+
+  test('quota during label lookup preserves the last Gmail access warning', async () => withEnv(env, async () => {
+    for (const engine of engines) {
+      const config = { ...googleConfig, g_services: 'gmail', g_loops_exclude_labels: 'invoices' };
+      const f = await source(engine, config);
+      const cfg = parseGoogleSourceConfig(config, f.dir);
+      const state = readGoogleState(f.dir);
+      state.api_access = { at: new Date().toISOString(), problems: [
+        { service: 'gmail', code: 'api_not_enabled', api: 'gmail.googleapis.com', api_title: 'Gmail API', project: null, enable_url: null },
+      ] };
+      writeGoogleState(f.dir, state);
+      await disposePersistenceConsumer(engine);
+      await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
+      try {
+        const { gmail, fetcher } = fakeGmail(cfg.account, []);
+        const limited = withGoogleAccount(async url => new URL(url).pathname.endsWith('/users/me/labels')
+          ? json({ error: { errors: [{ reason: 'userRateLimitExceeded' }] } }, 403, { 'retry-after': '0' }) : fetcher(url));
+        const result = await runGoogleSync(engine, f.id, cfg, options, limited);
+        expect(result).toMatchObject({ status: 'partial', stopped_on: 'usage_limit' });
+        expect(gmail.requests.some(path => path.endsWith('/messages'))).toBe(false);
+        expect(readGoogleState(f.dir).api_access).toEqual(state.api_access);
+      } finally { await restoreManaged(engine); }
+    }
+  }), 120_000);
+
   test('a quota-limited managed delta parks the suffix and does not start full reconcile or catch-up', async () => withEnv(env, async () => {
     chatReady();
     for (const engine of engines) {
