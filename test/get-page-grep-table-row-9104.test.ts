@@ -11,6 +11,18 @@ async function* stream(s: string): AsyncGenerator<Buffer> { yield Buffer.from(s)
 const rows = Array.from({ length: 40 }, (_, i) => `| ${i + 1} | fact number ${i + 1} |`);
 const doc = ['# Page', '', '| # | fact |', '|---|---|', ...rows, 'trailing prose line', '', 'tail'].join('\n') + '\n';
 
+test('inline and segmented grep agree on line boundaries, context, alternatives and misses', async () => {
+  const text = 'Việt Nam\r\n\r\n| One | first |\n| Two | SECOND |\n\n```\n| three\n| four\n```\nlast';
+  const bytes = Buffer.from(text);
+  const pieces = async function* () {
+    for (let i = 0; i < bytes.length; i += 3) yield bytes.subarray(i, i + 3);
+  };
+  for (const term of ['việt', 'absent|second', 'three', 'four\n```', 'LAST', 'missing']) {
+    const expected = await readGrep(pieces(), term, 1, 100_000, t => t);
+    expect(await readGrep(bytes, term, 1, 100_000, t => t)).toEqual(expected);
+  }
+});
+
 test('grep at context 0 on one table row returns only that row', async () => {
   const out = await readGrep(stream(doc), 'fact number 7 ', 0, 100_000, (t) => t) as { grep: { blocks: Array<{ line_start: number; line_end: number; text: string }> } };
   expect(out.grep.blocks).toEqual([expect.objectContaining({ line_start: 11, line_end: 11, text: '| 7 | fact number 7 |' })]);
