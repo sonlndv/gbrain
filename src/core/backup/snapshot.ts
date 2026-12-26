@@ -5,6 +5,8 @@ import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdt
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { VERSION } from '../../version.ts';
 import { PGLiteEngine } from '../pglite-engine.ts';
+import { pgliteCloseTimeoutMs } from '../background-work.ts';
+import { withTimeout } from '../timeout.ts';
 import { releaseLock, type LockHandle } from '../pglite-lock.ts';
 import { acquireBootstrapLock } from '../bootstrap/lock.ts';
 import { configDir, type GBrainConfig } from '../config.ts';
@@ -154,6 +156,7 @@ export async function createPgliteBackup(options: { output: string; root?: strin
   }
   const lock = await acquireBootstrapLock(root);
   let work: string | undefined;
+  let closing: Promise<LockHandle> | undefined;
   let retained: LockHandle | undefined;
   const engine = new PGLiteEngine();
   try {
@@ -184,7 +187,8 @@ export async function createPgliteBackup(options: { output: string; root?: strin
     // An absolute local dataDir selects PGlite's NodeFS. dumpDataDir materializes
     // the entire cluster before returning a Blob, so streaming that Blob is too late.
     if (process.platform === 'linux' && existsSync('/proc/self/fd') && engine.db.dataDir === resolve(dbPath)) {
-      retained = await engine.closeRetainingLock();
+      closing = engine.closeRetainingLock();
+      retained = await withTimeout(closing, pgliteCloseTimeoutMs(), 'PGLite backup close');
       try { writeNodeFsDump(resolve(dbPath), tar); }
       catch (cause) { throw backupDumpFailed(cause, sweep); }
     } else {
@@ -223,7 +227,11 @@ export async function createPgliteBackup(options: { output: string; root?: strin
   } finally {
     try {
       if (retained) await releaseLock(retained);
-      else await engine.disconnect();
+      else if (closing) {
+        // A deadline bounds the caller, not the close. Only a successful late
+        // close transfers ownership; a failed close keeps it until process exit.
+        void closing.then(releaseLock, () => {}).catch(error => console.error('[backup] late writer lock release failed:', error));
+      } else await engine.disconnect();
     } finally {
       try { if (work) rmSync(work, { recursive: true, force: true }); } finally { lock.release(); }
     }

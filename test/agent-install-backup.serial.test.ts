@@ -404,6 +404,32 @@ test('a changing managed file inventory prevents backup publication and preserve
   expect(await withBrain(root, e => e.executeRaw('SELECT fact FROM facts'))).toContainEqual({ fact: 'unique DB-only durable fact' });
 });
 
+test.if(process.platform === 'linux' && existsSync('/proc/self/fd'))('a slow backup close times out without publishing or releasing the writer early', async () => {
+  const output = join(temporary, 'slow-close.gbrain-backup');
+  const db = join(root, '.gbrain', 'brain.pglite');
+  const gate = Promise.withResolvers<void>();
+  const original = PGLiteEngine.prototype.closeRetainingLock;
+  const close = spyOn(PGLiteEngine.prototype, 'closeRetainingLock').mockImplementation(async function (this: PGLiteEngine) {
+    await gate.promise;
+    return original.call(this);
+  });
+  try {
+    await withEnv({ GBRAIN_PGLITE_CLOSE_TIMEOUT_MS: '1000' }, async () => {
+      await expect(createPgliteBackup({ root, output })).rejects.toMatchObject({ name: 'OperationTimeoutError', ms: 1000 });
+    });
+    expect(existsSync(output)).toBe(false);
+    await expect(acquireLock(db, { timeoutMs: 20 })).rejects.toBeInstanceOf(PgliteBusyError);
+    const setup = await acquireBootstrapLock(root);
+    setup.release();
+  } finally {
+    close.mockRestore();
+    gate.resolve();
+  }
+  const next = await acquireLock(db, { timeoutMs: 3000 });
+  await releaseLock(next);
+  expect(existsSync(output)).toBe(false);
+}, 10_000);
+
 test('PGLite busy failures are typed and preserve the live lock', async () => {
   const dir = join(temporary, 'locked'); const lock = await acquireLock(dir);
   try {
