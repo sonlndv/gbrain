@@ -13,10 +13,13 @@
  * claim about it.
  */
 import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { extractPgliteDump, readBackupArchive, writeBackupArchive } from '../src/core/backup/archive.ts';
+import { extractPgliteDump, hashFile, readBackupArchive, readBackupManifest, writeBackupArchive } from '../src/core/backup/archive.ts';
+
+const blockSize = 1024 * 1024;
 
 let temporary: string;
 // realpath: on macOS tmpdir() sits under /var, a symlink the archive root refuses.
@@ -47,39 +50,90 @@ function ustar(path: string, body: Buffer | null): Buffer {
 test('writeBackupArchive publishes next to its parent flush and readBackupArchive returns every byte', async () => {
   const source = join(temporary, 'source'); mkdirSync(join(source, 'memory', 'nested'), { recursive: true });
   const bytes = Buffer.from([0, 1, 2, 255, 128, 10, 13, 26]);
+  const large = Buffer.alloc(2 * blockSize + 37, 0x5a);
+  large.fill(0xa5, blockSize, 2 * blockSize);
+  large.fill(0x3c, 2 * blockSize);
+  writeFileSync(join(source, 'memory', 'large.bin'), large);
   writeFileSync(join(source, 'memory', 'nested', 'note.md'), '# nested\n\nbody\n');
   writeFileSync(join(source, 'memory', 'bytes.bin'), bytes);
   writeFileSync(join(source, 'empty.txt'), '');
   const output = join(temporary, 'out', 'brain.gbrain-backup'); mkdirSync(join(temporary, 'out'));
   const manifest = await writeBackupArchive(output, { kind: 'test' }, [
+    { path: 'files/memory/large.bin', file: join(source, 'memory', 'large.bin') },
     { path: 'files/memory/nested/note.md', file: join(source, 'memory', 'nested', 'note.md') },
     { path: 'files/memory/bytes.bin', file: join(source, 'memory', 'bytes.bin') },
     { path: 'files/empty.txt', file: join(source, 'empty.txt') },
   ]);
-  expect(manifest.entries.map(e => e.path)).toEqual(['files/memory/nested/note.md', 'files/memory/bytes.bin', 'files/empty.txt']);
+  expect(manifest.entries.map(e => e.path)).toEqual(['files/memory/large.bin', 'files/memory/nested/note.md', 'files/memory/bytes.bin', 'files/empty.txt']);
   expect(readdirSync(join(temporary, 'out'))).toEqual(['brain.gbrain-backup']);
   expect(statSync(output).size).toBeGreaterThan(0);
 
   const restored = join(temporary, 'restored'); mkdirSync(restored);
   expect(readBackupArchive(output, restored)).toEqual(manifest);
+  expect(readFileSync(join(restored, 'files', 'memory', 'large.bin')).equals(large)).toBe(true);
   expect(readFileSync(join(restored, 'files', 'memory', 'nested', 'note.md'), 'utf8')).toBe('# nested\n\nbody\n');
   expect(readFileSync(join(restored, 'files', 'memory', 'bytes.bin'))).toEqual(bytes);
   expect(readFileSync(join(restored, 'files', 'empty.txt'))).toEqual(Buffer.alloc(0));
 });
 
+test.each([0, 5, 64 * 1024, blockSize + 1])('hashFile includes every byte of a %i-byte file', size => {
+  const path = join(temporary, `hash-${size}`);
+  const contents = Buffer.alloc(size, 0xeb);
+  if (size) contents[size - 1] = 0x1a;
+  writeFileSync(path, contents);
+  expect(hashFile(path)).toEqual({ size, sha256: createHash('sha256').update(contents).digest('hex') });
+});
+
+test('readBackupManifest rejects a short length header', () => {
+  const archive = join(temporary, 'short-header.backup');
+  writeFileSync(archive, Buffer.from('GBRAIN-BACKUP-1\n\0\0'));
+  expect(() => readBackupManifest(archive)).toThrow('Truncated backup archive.');
+});
+
+test('writeBackupArchive does not publish when the expected file digest is stale', async () => {
+  const source = join(temporary, 'stale-digest.bin');
+  const output = join(temporary, 'stale-digest-output'); mkdirSync(output);
+  const original = Buffer.from('original');
+  writeFileSync(source, 'modified');
+  await expect(writeBackupArchive(join(output, 'archive.backup'), {}, [{
+    path: 'data.bin',
+    file: source,
+    expected: { size: original.length, sha256: createHash('sha256').update(original).digest('hex') },
+  }])).rejects.toThrow('A file changed after the database snapshot');
+  expect(readdirSync(output)).toEqual([]);
+});
+
+test.each(['corrupt', 'truncated'] as const)('readBackupArchive rejects a %s final payload block', async damage => {
+  const source = join(temporary, `${damage}.bin`);
+  const archive = join(temporary, `${damage}.backup`);
+  writeFileSync(source, Buffer.alloc(blockSize + 19, 0xb6));
+  await writeBackupArchive(archive, {}, [{ path: 'data.bin', file: source }]);
+  const encoded = readFileSync(archive);
+  encoded[encoded.length - 1] ^= 0xff;
+  writeFileSync(archive, damage === 'truncated' ? encoded.subarray(0, -1) : encoded);
+  const destination = join(temporary, `restore-${damage}`);
+  mkdirSync(destination);
+  expect(() => readBackupArchive(archive, destination)).toThrow(
+    damage === 'truncated' ? 'Backup length does not match its inventory.' : 'Backup checksum mismatch: data.bin',
+  );
+});
+
 test('extractPgliteDump restores the cluster tree, empty directories included', () => {
   const emptyDirectories = ['pg_tblspc', 'pg_wal/archive_status', 'pg_notify', 'pg_stat_tmp', 'pg_snapshots'];
+  const relation = Buffer.alloc(blockSize + 17, 0xc1);
+  relation.fill(0x27, blockSize);
   const tar = Buffer.concat([
     ustar('PG_VERSION', Buffer.from('16\n')),
     ustar('global', null),
     ustar('global/pg_control', Buffer.alloc(8192, 7)),
     ustar('base', null),
     ustar('base/1', null),
-    ustar('base/1/1234', Buffer.from('relation bytes')),
+    ustar('base/1/1234', relation),
+    ustar('base/1/5678', Buffer.from('small relation')),
     ustar('pg_wal', null),
     ...emptyDirectories.map(d => ustar(d, null)),
     ustar('postmaster.pid', Buffer.from('-42\n/pglite/data\n')),
-    Buffer.alloc(1024),
+    Buffer.alloc(blockSize + 1024), // More than one scratch block of zero terminator/padding.
   ]);
   const file = join(temporary, 'database.tar'); writeFileSync(file, tar);
   const cluster = join(temporary, 'cluster'); mkdirSync(cluster);
@@ -87,6 +141,21 @@ test('extractPgliteDump restores the cluster tree, empty directories included', 
   for (const directory of emptyDirectories) expect(readdirSync(join(cluster, directory))).toEqual([]);
   expect(readFileSync(join(cluster, 'PG_VERSION'), 'utf8')).toBe('16\n');
   expect(readFileSync(join(cluster, 'global', 'pg_control'))).toEqual(Buffer.alloc(8192, 7));
-  expect(readFileSync(join(cluster, 'base', '1', '1234'), 'utf8')).toBe('relation bytes');
+  expect(readFileSync(join(cluster, 'base', '1', '1234')).equals(relation)).toBe(true);
+  expect(readFileSync(join(cluster, 'base', '1', '5678'), 'utf8')).toBe('small relation');
   expect(readdirSync(cluster)).not.toContain('postmaster.pid');
+});
+
+test('extractPgliteDump rejects nonzero data in the last block after the tar terminator', () => {
+  const padding = Buffer.alloc(blockSize + 2);
+  padding[padding.length - 1] = 0x01;
+  const file = join(temporary, 'trailing-data.tar');
+  writeFileSync(file, Buffer.concat([
+    ustar('PG_VERSION', Buffer.from('16\n')),
+    ustar('global/pg_control', Buffer.alloc(16, 0xa1)),
+    Buffer.alloc(512),
+    padding,
+  ]));
+  const cluster = join(temporary, 'trailing-data-cluster'); mkdirSync(cluster);
+  expect(() => extractPgliteDump(file, cluster)).toThrow('Data after the PGLite tar terminator.');
 });
