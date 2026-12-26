@@ -375,8 +375,6 @@ function threadFailureMessage(tid: string, notCounted: boolean, usageLimit: bool
   );
 }
 
-/** GST-3452: a provider usage or rate limit (gbrain.io's allowance, Google's quota): the sweep stops and the next sync resumes. */
-
 /**
  * #5581: current mail must be imported down to this far below the newest
  * message before a sweep may call the source fresh. A new install's history
@@ -405,10 +403,20 @@ interface GmailSweep {
   state: GoogleSourceState;
   activePack: ActivePack;
   summary: GoogleSyncSummary;
+  /** Gmail-only stop; a limit from Contacts or Calendar does not gate Gmail. */
+  limitStopped: boolean;
   countedSlugs: Set<string>;
   holds: ConnectorHoldSession;
   /** Window mode: threads landed or found unchanged this run, so a later page listing an older message of one is not a change. */
   walked: Set<string>;
+}
+
+/** GST-3452: stop Gmail for this sweep, but retain the run-level usage-limit reporting. */
+function recordGmailUsageLimit(g: GmailSweep, error: unknown): boolean {
+  if (!isUsageLimit(error)) return false;
+  g.limitStopped = true;
+  g.summary.limitStopped = true;
+  return true;
 }
 
 /** `listedMs`: the time of the fetched message whose id is the listed version, when the thread holds it. */
@@ -467,14 +475,14 @@ async function attemptThread(g: GmailSweep, tid: string, version: string | null,
     const classified = await g.holds.fail(tid, e, { version, slug: seen.thread && seen.thread.messages.length > 0 ? threadRelPath(seen.thread).replace(/\.md$/, '') : null,
       meta: { sender: last?.from ?? null, subject: first?.subject ?? null, upstream_at: last ? last.dateIso : null } });
     const rateLimited = classified.scope === 'rate_limit';
-    const usageLimit = rateLimited && isUsageLimit(e);
+    const usageLimit = recordGmailUsageLimit(g, e);
     g.summary.failedFiles++;
     g.deps.log(threadFailureMessage(tid, rateLimited, usageLimit, e));
-    if (wasHeld && !rateLimited) return { kind: 'skipped' };
-    if (usageLimit) {
-      g.summary.limitStopped = true;
-      g.summary.limitedItems = (g.summary.limitedItems ?? 0) + 1;
-    } else markPartial(g.summary, `gmail thread failed: ${e instanceof Error ? e.message : String(e)}`, true);
+    if (usageLimit) g.summary.limitedItems = (g.summary.limitedItems ?? 0) + 1;
+    else {
+      if (wasHeld && !rateLimited) return { kind: 'skipped' };
+      markPartial(g.summary, `gmail thread failed: ${e instanceof Error ? e.message : String(e)}`, true);
+    }
     return { kind: usageLimit ? 'rate_limited' : 'failed' };
   }
 }
@@ -522,7 +530,6 @@ async function walkGmailWindow(g: GmailSweep, floorKey: 'gmail_backfill_floor_ms
   let spanMs = floorMs - lowerMs;
   let bankedFirst = false;
   let earlyBankTries = 0;
-  let limited = false;
   // #10630: the threads this walk landed below its floor, with the version each landed at, are saved with the cursor. The
   // floor passes a second only once every thread listed in it is settled, so a second holding more threads than one sweep
   // reaches never passed while `settled` started empty every sweep. A thread listed again at its carried version is settled
@@ -560,8 +567,8 @@ async function walkGmailWindow(g: GmailSweep, floorKey: 'gmail_backfill_floor_ms
     // A proof only spares the next sweep a re-walk, so a listing that fails or is cut short proves nothing and the walk
     // goes on; a usage limit ends the sweep instead. After a usage limit it gets ABORT_PROOF_MS, and none on gbrain.io, whose allowance is spent for the account.
     const bank = async (oldestMs: number): Promise<boolean> => {
-      if (limited && !gmail.supportsHistory) return false;
-      const bounded = signal?.aborted || limited;
+      if (g.limitStopped && !gmail.supportsHistory) return false;
+      const bounded = signal?.aborted || g.limitStopped;
       const proofSignal = bounded ? AbortSignal.any([AbortSignal.timeout(ABORT_PROOF_MS), ...(signal && !signal.aborted ? [signal] : [])]) : signal;
       for (const atMs of [Math.floor(oldestMs / 1000) * 1000, Math.floor(oldestMs / 1000) * 1000 + 1000]) {
         if (atMs >= floorMs) return false;
@@ -610,7 +617,7 @@ async function walkGmailWindow(g: GmailSweep, floorKey: 'gmail_backfill_floor_ms
           // A rate limit is per-user: defer the rest of the batch.
           if (!batchFailed) landedOldest = batchOldest;
           batchFailed = true;
-          if (outcome.kind === 'rate_limited') { limited = true; break; }
+          if (outcome.kind === 'rate_limited') break;
         } else settled.add(tid);
       }
       if (deps.managed && signal?.aborted) break;
@@ -657,12 +664,12 @@ async function sweepGmail(g: GmailSweep, onCurrent?: () => Promise<void>): Promi
     await saveGoogleState(deps, state);
   }
 
-  if (deps.privateSenders && await retierPrivatePages(g) === 'aborted') return false;
+  if (deps.privateSenders && (await retierPrivatePages(g) === 'aborted' || g.limitStopped)) return false;
 
   let currentDrained: boolean;
   if (!gmail.supportsHistory) {
     const recent = await walkRecentWindow(g, cutoffMs);
-    if (recent === 'aborted') return false;
+    if (recent === 'aborted' || g.limitStopped) return false;
     currentDrained = recent === 'done';
   } else {
   // Anchor the delta lane BEFORE importing anything: changes that land
@@ -687,10 +694,10 @@ async function sweepGmail(g: GmailSweep, onCurrent?: () => Promise<void>): Promi
 
   // ── Current mail first: delta, then any history-expired gap ──
   const delta = await drainGmailDelta(g, cutoffMs);
-  if (delta === 'aborted') return false;
+  if (delta === 'aborted' || g.limitStopped) return false;
   if (state.gmail_gap_floor_ms != null) {
     const gap = await walkGmailWindow(g, 'gmail_gap_floor_ms', state.gmail_gap_after_ms ?? cutoffMs);
-    if (gap === 'aborted') return false;
+    if (gap === 'aborted' || g.limitStopped) return false;
     if (gap === 'done') {
       state.gmail_gap_after_ms = null;
       state.gmail_gap_floor_ms = null;
@@ -704,9 +711,9 @@ async function sweepGmail(g: GmailSweep, onCurrent?: () => Promise<void>): Promi
   // hold and never blocks the cursor.
   for (const tid of g.holds.dueHeldKeys().filter(isGmailHoldKey)) {
     if (deps.opts.signal?.aborted) return false;
-    await attemptThread(g, tid, null, cutoffMs);
+    if ((await attemptThread(g, tid, null, cutoffMs)).kind === 'rate_limited') return false;
   }
-  if (await settleGraceHolds(g, cutoffMs) === 'aborted') return false;
+  if (await settleGraceHolds(g, cutoffMs) === 'aborted' || g.limitStopped) return false;
   const isCurrent = (): boolean => {
     if (!currentDrained) return false;
     if (state.gmail_backfill_done) return true;
@@ -797,7 +804,6 @@ async function retierPrivatePages(g: GmailSweep): Promise<'aborted' | void> {
     byThread.set(r.tid, [...(byThread.get(r.tid) ?? []), { slug: r.slug, source_path: r.source_path }]);
   }
   let failed = 0;
-  let limited = false;
   let failure: string | null = null;
   let rewritten = 0;
   let unsettled = 0;
@@ -815,7 +821,7 @@ async function retierPrivatePages(g: GmailSweep): Promise<'aborted' | void> {
       if (deps.managed) rethrowConnectorWriteError(e);
       failed++;
       deps.log(`[google] re-tiering thread ${tid} as private failed (retried next sweep): ${e instanceof Error ? e.message : String(e)}`);
-      if (isUsageLimit(e)) { limited = true; break; }
+      if (recordGmailUsageLimit(g, e)) break;
       failure = e instanceof Error ? e.message : String(e);
       continue;
     }
@@ -843,7 +849,6 @@ async function retierPrivatePages(g: GmailSweep): Promise<'aborted' | void> {
     deps.log(`[google] ${rewritten} page(s) rewritten as private after the private-senders list grew; on a git-backed brain, earlier commits still hold their previous text`);
   }
   if (failed > 0) {
-    if (limited) g.summary.limitStopped = true;
     if (failure !== null) markPartial(g.summary, `private re-tier failed: ${failure}`);
     return;
   }
@@ -884,9 +889,13 @@ async function settleGraceHolds(g: GmailSweep, cutoffMs: number): Promise<'abort
         if (e instanceof GoogleCursorExpiredError && e.status === 404) return 'gone';
         if (deps.managed) rethrowConnectorWriteError(e);
         deps.log(`[google] grace re-check of thread ${tid} failed (kept for the next sweep): ${e instanceof Error ? e.message : String(e)}`);
+        if (isUsageLimit(e)) throw e;
         return 'failed';
       }
-    } });
+    } }).catch((error: unknown) => {
+      // Exit the grace loop without settling the limiting thread or the unread holds.
+      if (!recordGmailUsageLimit(g, error)) throw error;
+    });
   if (settled === 'aborted') return 'aborted';
 }
 
@@ -1248,6 +1257,7 @@ async function runGoogleSyncInner(engine: BrainEngine, sourceId: string, cfg: Go
   }
   const activeServices = grantedScopes.length > 0 ? grantedServices : cfg.services;
   // #5686: every enabled service reads as the pinned account; checked before any service runs.
+  let gmailAccountProbeLimited = false;
   if (managed && reader) {
     // Every gbrain.io answer names its mailbox and the reader refuses a mismatch; the profile read proves the terminal answers.
     try {
@@ -1258,8 +1268,10 @@ async function runGoogleSyncInner(engine: BrainEngine, sourceId: string, cfg: Go
     }
     await managed.assertAccount({ kind: 'google', email: cfg.account });
   } else if (managed) {
-    const { email } = await resolveGoogleAccount({ gmail: gmail as GmailClient, calendar, people, userinfo: googleUserinfo(tokens, fetchImpl ?? fetch) }, activeServices, opts.signal);
+    const { email, errors } = await resolveGoogleAccount({ gmail, calendar, people, userinfo: googleUserinfo(tokens, fetchImpl ?? fetch) }, activeServices, opts.signal);
     await managed.assertAccount(email ? { kind: 'google', email } : null);
+    // Calendar or userinfo can prove the account after Gmail exhausted its quota.
+    gmailAccountProbeLimited = isUsageLimit(errors.gmail);
   }
 
   const state = managed ? managed.state(emptyState()) : readGoogleState(cfg.dir);
@@ -1270,6 +1282,8 @@ async function runGoogleSyncInner(engine: BrainEngine, sourceId: string, cfg: Go
     carryLegacyFailCounts(state.item_holds, state.gmail_fail_counts, (id) => id, new Date().toISOString()), { full: opts.full });
   state.item_holds = holds.holds.initial();
   delete state.gmail_fail_counts;
+  const gmailSweep: GmailSweep = { deps, gmail, state, activePack, summary, countedSlugs, holds, walked: new Set(), limitStopped: gmailAccountProbeLimited };
+  if (gmailAccountProbeLimited) summary.limitStopped = true;
   progress.start('sync.google_materialize');
 
   try {
@@ -1319,14 +1333,20 @@ async function runGoogleSyncInner(engine: BrainEngine, sourceId: string, cfg: Go
     }
 
     let gmailSweepOk = !activeServices.includes('gmail'); // gmail not active = not gating freshness
-    if (activeServices.includes('gmail')) {
+    if (gmailAccountProbeLimited) log('[google] Gmail account probe stopped at a usage limit; the next sync resumes');
+    else if (activeServices.includes('gmail')) {
       const stop = startHeartbeat(progress, 'gmail sweep');
       try {
-        deps.exclusion = await resolveSweepExclusion(deps, gmail);
+        deps.exclusion = await resolveSweepExclusion(deps, {
+          getLabels: (labelOpts) => gmail.getLabels(labelOpts).catch((error: unknown) => {
+            recordGmailUsageLimit(gmailSweep, error);
+            throw error;
+          }),
+        });
         // sweepGmail reports thread-level failures via its return value —
         // they exit through normal returns, not throws, and stamping
         // last_sync_at over them would blind the staleness gate (H1).
-        gmailSweepOk = await sweepGmail({ deps, gmail, state, activePack, summary, countedSlugs, holds, walked: new Set() }, async () => {
+        gmailSweepOk = !gmailSweep.limitStopped && await sweepGmail(gmailSweep, async () => {
           // #5581: current mail is complete but the backfill is not: bank freshness now, while the managed lease can still write.
           if (managed && summary.status !== 'partial' && !summary.limitStopped && !opts.signal?.aborted) {
             await saveGoogleState(deps, state, true, new Date(state.gmail_newest_ms ?? Date.now()).toISOString());
@@ -1336,13 +1356,12 @@ async function runGoogleSyncInner(engine: BrainEngine, sourceId: string, cfg: Go
         if (summary.ingestTiers) log(`[google] ingest tiers: ${Object.entries(summary.ingestTiers).map(([tier, n]) => `${tier}=${n}`).join(' ')}`);
         // A delete scan lists the whole window in one go; gbrain.io sources read by window and keep pages of deleted mail.
         if (opts.full && !gmail.supportsHistory) log('[google] --full delete reconcile skipped: this source reads mail through gbrain.io');
-        else if (opts.full) await reconcileGmailDeletes(deps, gmail, summary);
+        else if (opts.full && !gmailSweep.limitStopped) await reconcileGmailDeletes(deps, gmail, summary);
       } catch (e) {
         if (managed) rethrowConnectorWriteError(e);
         serviceFailed('gmail', e);
         serviceErrors.push(`gmail: ${e instanceof Error ? e.message : String(e)}`);
-        if (isUsageLimit(e)) summary.limitStopped = true;
-        else markPartial(summary, `gmail sweep failed: ${e instanceof Error ? e.message : String(e)}`);
+        if (!recordGmailUsageLimit(gmailSweep, e)) markPartial(summary, `gmail sweep failed: ${e instanceof Error ? e.message : String(e)}`);
         if (isCredentialError(e)) log(e.toHuman());
         else log(`[google] gmail sweep failed: ${e instanceof Error ? e.message : String(e)}`);
       } finally {
@@ -1358,27 +1377,32 @@ async function runGoogleSyncInner(engine: BrainEngine, sourceId: string, cfg: Go
     else if (problems.length === 0 && state.api_access) state.api_access = null;
     if (grantedScopes.length > 0 && missingServices.length > 0) markPartial(summary, `no granted scope for ${missingServices.join(', ')}`);
     if (opts.signal?.aborted) markPartial(summary, 'run aborted');
-    const stoppedOnUsageLimit = summary.limitStopped === true && summary.status === 'synced' && summary.failedFiles === (summary.limitedItems ?? 0);
-    if (summary.limitStopped) markPartial(summary, 'usage limit reached');
-    if (opts.full && summary.status === 'synced') state.last_full_at = new Date().toISOString();
 
     // #5867 managed-only 30-day catch-up and the #5868 one-shot backfill marker; never on an aborted sweep.
     let catchup: LoopsEnqueueReport | null = null;
     if (activeServices.includes('gmail') && !opts.signal?.aborted) {
       if (deps.graceBackfillSeeded) state.loop_grace_backfill_done = true;
-      if (managed) {
+      if (managed && !gmailSweep.limitStopped) {
         try {
           catchup = await runLoopsCatchup({ engine, sourceId, state, log, signal: opts.signal, myAddresses: myAddressSet(entry),
             exclusion: deps.exclusion, inFlight: new Set([...deps.extractCandidates.map(c => c.slug), ...(deps.pendingLoopDerivations ?? []).map(p => p.slug)]),
             fetchThread: async (tid) => {
               try { return redactThreadBodies(await gmail.getThread(tid, cfg.account, opts.signal ? { signal: opts.signal } : {}), deps.redactCredentials); }
-              catch (e) { if (e instanceof GoogleCursorExpiredError && e.status === 404) return null; throw e; }
+              catch (e) {
+                if (e instanceof GoogleCursorExpiredError && e.status === 404) return null;
+                recordGmailUsageLimit(gmailSweep, e);
+                throw e;
+              }
             } });
         } catch (e) {
           log(`[google] loops catch-up failed (retried next sweep): ${e instanceof Error ? e.message : String(e)}`);
         }
       }
     }
+
+    const stoppedOnUsageLimit = summary.limitStopped === true && summary.status === 'synced' && summary.failedFiles === (summary.limitedItems ?? 0);
+    if (summary.limitStopped) markPartial(summary, 'usage limit reached');
+    if (opts.full && summary.status === 'synced') state.last_full_at = new Date().toISOString();
 
     // Per-service cursors were advanced in-place only on success; persist.
     // Throws connector_holds_exhausted before any save, so the cursor stays.

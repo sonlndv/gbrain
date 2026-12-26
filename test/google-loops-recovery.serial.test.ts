@@ -17,7 +17,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, setSystemTime, test }
 import type { BrainEngine } from '../src/core/engine.ts';
 import { configureGateway, resetGateway, __setChatTransportForTests, type ChatResult } from '../src/core/ai/gateway.ts';
 import { parseGoogleSourceConfig, runGoogleSync } from '../src/core/google/google-source.ts';
-import { readGoogleState } from '../src/core/google/google-source.ts';
+import { readGoogleState, writeGoogleState } from '../src/core/google/sweep-shared.ts';
 import { GRACE_REFETCH_PER_SWEEP } from '../src/core/google/loop-catchup.ts';
 import { makeLoopsExtractHandler } from '../src/core/minions/handlers/loops-extract.ts';
 import { makeSyncHandler } from '../src/core/minions/handlers/sync.ts';
@@ -56,9 +56,11 @@ async function captureStderr<T>(fn: () => Promise<T>): Promise<{ result: T; line
 
 /** A minimal Gmail: profile, sendAs, windowed listing, a history cursor and thread reads (counted). */
 function fakeGmail(account: string, threads: FakeThread[]) {
-  const gmail = { historyId: '1000', flagged: [] as string[], threadReads: [] as string[], threads, unlisted: new Set<string>() };
+  const gmail = { historyId: '1000', flagged: [] as string[], threadReads: [] as string[], threads, unlisted: new Set<string>(),
+    requests: [] as string[], failures: new Map<string, 'quota' | 'unavailable'>() };
   const fetcher = async (url: string) => {
     const u = new URL(url);
+    gmail.requests.push(u.pathname);
     if (u.pathname.endsWith('/settings/sendAs')) return json({ sendAs: [] });
     if (u.pathname.endsWith('/users/me/profile')) return json({ emailAddress: account, historyId: gmail.historyId });
     if (u.pathname.endsWith('/users/me/messages')) {
@@ -75,6 +77,9 @@ function fakeGmail(account: string, threads: FakeThread[]) {
     const m = u.pathname.match(/\/users\/me\/threads\/([^/]+)$/);
     if (m) {
       gmail.threadReads.push(m[1]);
+      const failure = gmail.failures.get(m[1]);
+      if (failure === 'quota') return json({ error: { message: 'User-rate limit exceeded.', errors: [{ reason: 'userRateLimitExceeded' }] } }, 403, { 'retry-after': '0' });
+      if (failure === 'unavailable') return json({ error: { message: 'Service unavailable.' } }, 503, { 'retry-after': '0' });
       const t = gmail.threads.find((x) => x.tid === m[1]);
       if (!t) return json({ error: { code: 404, message: 'Requested entity was not found.' } }, 404);
       return json({ id: t.tid, messages: [{ id: `m${t.tid}`, threadId: t.tid, labelIds: ['INBOX'], internalDate: String(t.ms),
@@ -237,6 +242,187 @@ describe('#5867 managed Gmail sweeps enqueue loops_extract', () => {
       expect(state?.loops_catchup?.done ?? false).toBe(false);
       expect(state?.loop_grace_backfill_done ?? false).toBe(false);
       expect(await loopsJobs(engine, f.id)).toHaveLength(0);
+    }
+  }), 120_000);
+});
+
+describe('Gmail sweep quota stops', () => {
+  for (const failure of ['quota', 'unavailable'] as const) {
+    test(`grace re-fetch ${failure}: only quota stops remaining holds and historical work`, async () => withEnv(env, async () => {
+      for (const engine of engines) {
+        await engine.setConfig('loops.extraction_enabled', 'false');
+        const f = await gmailSource(engine, false);
+        try {
+          const ms = Date.now() - 3 * DAY;
+          const due = Array.from({ length: 5 }, (_, i) => ({ tid: `17aa00000000d00${i}`, ms }));
+          const old = { tid: '17aa00000000d010', ms: ms - 40 * DAY };
+          const { gmail, fetcher } = fakeGmail(f.cfg.account, [...due, old]);
+          for (const t of due) gmail.unlisted.add(t.tid);
+          const sync = () => runGoogleSync(engine, f.id, f.cfg, { ...options, full: true }, withGoogleAccount(fetcher, f.cfg.account));
+          const state = readGoogleState(f.dir);
+          state.gmail_history_id = gmail.historyId;
+          state.loop_grace_backfill_done = true;
+          state.loop_grace_holds = Object.fromEntries(due.map((t, i) => [t.tid, { due_ms: ms + i, slug: null, rev: null, spec: null }]));
+          writeGoogleState(f.dir, state);
+          gmail.failures.set(due[1].tid, failure);
+
+          const result = await sync();
+          const stopped = readGoogleState(f.dir);
+          if (failure === 'quota') {
+            // Send-as, history, one successful thread, then the initial 403 plus six client retries.
+            expect(gmail.requests).toHaveLength(10);
+            expect(gmail.threadReads).toEqual([due[0].tid, ...Array(7).fill(due[1].tid)]);
+            expect(result).toMatchObject({ status: 'partial', stopped_on: 'usage_limit', partial_causes: ['usage limit reached'] });
+            expect(result.failedFiles).toBeUndefined();
+            expect(stopped.gmail_backfill_done).toBe(false);
+            expect(Object.keys(stopped.loop_grace_holds ?? {}).sort()).toEqual(due.slice(1).map(t => t.tid));
+
+            gmail.requests.length = gmail.threadReads.length = 0;
+            gmail.failures.clear();
+            const resumed = await runGoogleSync(engine, f.id, f.cfg, options, withGoogleAccount(fetcher, f.cfg.account));
+            expect(resumed.status).not.toBe('partial');
+            expect(gmail.threadReads).toEqual([...due.slice(1).map(t => t.tid), old.tid]);
+            const complete = readGoogleState(f.dir);
+            expect(complete.loop_grace_holds).toEqual({});
+            expect(complete.gmail_backfill_done).toBe(true);
+          } else {
+            expect(gmail.threadReads).toEqual([due[0].tid, ...Array(4).fill(due[1].tid), ...due.slice(2).map(t => t.tid), old.tid]);
+            expect(result.stopped_on).toBeUndefined();
+            expect(stopped.gmail_backfill_done).toBe(true);
+            expect(Object.keys(stopped.loop_grace_holds ?? {})).toEqual([due[1].tid]);
+          }
+        } finally {
+          await restoreManaged(engine);
+        }
+      }
+    }), 120_000);
+  }
+
+  test('quota in delta defers the gap and due held keys; quota on a held key defers later retries', async () => withEnv(env, async () => {
+    for (const engine of engines) {
+      await engine.setConfig('loops.extraction_enabled', 'false');
+      const f = await gmailSource(engine, false);
+      try {
+        const ms = Date.now() - 20 * DAY;
+        const delta = { tid: '17aa00000000d011', ms: ms + DAY };
+        const gap = { tid: '17aa00000000d012', ms };
+        const held = [{ tid: '17aa00000000d013', ms: ms - DAY }, { tid: '17aa00000000d014', ms: ms - DAY }];
+        const { gmail, fetcher } = fakeGmail(f.cfg.account, [delta, gap, ...held]);
+        const sync = () => runGoogleSync(engine, f.id, f.cfg, { ...options, full: true }, withGoogleAccount(fetcher, f.cfg.account));
+        const state = readGoogleState(f.dir);
+        state.gmail_history_id = '1000';
+        state.gmail_backfill_done = true;
+        state.gmail_gap_after_ms = ms - HOUR;
+        state.gmail_gap_floor_ms = ms + HOUR;
+        state.gmail_fail_counts = Object.fromEntries(held.map(t => [t.tid, 100]));
+        state.loop_grace_backfill_done = true;
+        state.loop_automated_backfill_done = true;
+        writeGoogleState(f.dir, state);
+        gmail.historyId = '1010';
+        gmail.flagged = [delta.tid];
+        gmail.failures.set(delta.tid, 'quota');
+
+        expect(await sync()).toMatchObject({ status: 'partial', partial_causes: ['usage limit reached'] });
+        expect(gmail.requests.some(p => p.endsWith('/users/me/messages'))).toBe(false);
+        expect(gmail.threadReads).toEqual(Array(7).fill(delta.tid));
+        expect(readGoogleState(f.dir).gmail_gap_floor_ms).toBe(state.gmail_gap_floor_ms);
+
+        gmail.threadReads.length = 0;
+        gmail.failures.clear();
+        gmail.failures.set(held[0].tid, 'quota');
+        expect(await sync()).toMatchObject({ status: 'partial', partial_causes: ['usage limit reached'] });
+        expect(gmail.threadReads).toEqual([delta.tid, gap.tid, ...Array(7).fill(held[0].tid)]);
+        expect(readGoogleState(f.dir).gmail_gap_floor_ms).toBeNull();
+
+        gmail.threadReads.length = 0;
+        gmail.failures.clear();
+        expect((await sync()).status).not.toBe('partial');
+        expect(gmail.threadReads).toEqual(held.map(t => t.tid));
+        expect(readGoogleState(f.dir).item_holds?.items).toEqual({});
+      } finally {
+        await restoreManaged(engine);
+      }
+    }
+  }), 120_000);
+
+  test('a managed Gmail profile quota stops mail reads even when userinfo proves the account', async () => withEnv(env, async () => {
+    for (const engine of engines) {
+      await engine.setConfig('loops.extraction_enabled', 'false');
+      const f = await gmailSource(engine, true);
+      const { gmail, fetcher } = fakeGmail(f.cfg.account, []);
+      let profileAttempts = 0;
+      const limited = withGoogleAccount(async (url) => {
+        if (new URL(url).pathname.endsWith('/users/me/profile')) {
+          profileAttempts++;
+          return json({ error: { message: 'User-rate limit exceeded.', errors: [{ reason: 'userRateLimitExceeded' }] } }, 403, { 'retry-after': '0' });
+        }
+        return fetcher(url);
+      }, f.cfg.account);
+      const result = await runGoogleSync(engine, f.id, f.cfg, options, limited);
+      expect(profileAttempts).toBe(7);
+      expect(gmail.requests.map(p => p.split('/').at(-1))).toEqual(['sendAs']);
+      expect(result).toMatchObject({ status: 'partial', stopped_on: 'usage_limit', partial_causes: ['usage limit reached'] });
+    }
+  }), 120_000);
+
+  test('a quota-limited managed delta parks the suffix and does not start full reconcile or catch-up', async () => withEnv(env, async () => {
+    chatReady();
+    for (const engine of engines) {
+      await engine.setConfig('loops.extraction_enabled', 'false');
+      const f = await gmailSource(engine, true);
+      const catchup = { tid: '17aa00000000d020', ms: Date.now() - 20 * DAY };
+      const delta = Array.from({ length: 3 }, (_, i) => ({ tid: `17aa00000000d03${i}`, ms: Date.now() - 2 * HOUR }));
+      const { gmail, fetcher } = fakeGmail(f.cfg.account, [catchup]);
+      const sync = (full = false) => runGoogleSync(engine, f.id, f.cfg, { ...options, full }, withGoogleAccount(fetcher, f.cfg.account));
+      await sync();
+      await engine.setConfig('loops.extraction_enabled', 'true');
+      gmail.requests.length = gmail.threadReads.length = 0;
+      gmail.threads.push(...delta);
+      gmail.historyId = '1010';
+      gmail.flagged = delta.map(t => t.tid);
+      gmail.failures.set(delta[1].tid, 'quota');
+
+      const stopped = await sync(true);
+      expect(gmail.requests.filter(p => p.endsWith('/users/me/messages'))).toHaveLength(0);
+      expect(gmail.threadReads).toEqual([delta[0].tid, ...Array(7).fill(delta[1].tid)]);
+      expect(stopped).toMatchObject({ status: 'partial', stopped_on: 'usage_limit', partial_causes: ['usage limit reached'] });
+      expect(await googleState(engine, f, true)).toMatchObject({
+        gmail_history_id: '1010', gmail_pending_thread_ids: delta.slice(1).map(t => t.tid),
+      });
+      expect((await googleState(engine, f, true))?.loops_catchup).toBeUndefined();
+
+      gmail.threadReads.length = 0;
+      gmail.failures.clear();
+      expect((await sync()).status).not.toBe('partial');
+      expect(gmail.threadReads).toEqual([...delta.slice(1).map(t => t.tid), catchup.tid]);
+      expect((await googleState(engine, f, true))?.gmail_pending_thread_ids).toEqual([]);
+    }
+  }), 120_000);
+
+  test('a quota reached in managed catch-up is reported and leaves unread candidates pending', async () => withEnv(env, async () => {
+    chatReady();
+    for (const engine of engines) {
+      await engine.setConfig('loops.extraction_enabled', 'false');
+      const f = await gmailSource(engine, true);
+      const candidates = [
+        { tid: '17aa00000000d040', ms: Date.now() - 19 * DAY },
+        { tid: '17aa00000000d041', ms: Date.now() - 20 * DAY },
+      ];
+      const { gmail, fetcher } = fakeGmail(f.cfg.account, candidates);
+      const sync = () => runGoogleSync(engine, f.id, f.cfg, options, withGoogleAccount(fetcher, f.cfg.account));
+      await sync();
+      await engine.setConfig('loops.extraction_enabled', 'true');
+      gmail.threadReads.length = 0;
+      gmail.failures.set(candidates[0].tid, 'quota');
+
+      expect(await sync()).toMatchObject({ status: 'partial', stopped_on: 'usage_limit', partial_causes: ['usage limit reached'] });
+      expect(gmail.threadReads).toEqual(Array(7).fill(candidates[0].tid));
+      expect((await googleState(engine, f, true))?.loops_catchup?.done).toBe(false);
+
+      gmail.threadReads.length = 0;
+      gmail.failures.clear();
+      expect((await sync()).status).not.toBe('partial');
+      expect(gmail.threadReads).toEqual(candidates.map(t => t.tid));
     }
   }), 120_000);
 });
