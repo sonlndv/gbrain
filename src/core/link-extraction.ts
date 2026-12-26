@@ -475,10 +475,15 @@ export function entityRefPasses(content: string): EntityRef[][] {
   //     the page's dir. A `../dir/x.md` span pass 1 already claimed is skipped
   //     so the two passes never double-emit.
   const sameDirPattern = new RegExp(SAME_DIR_MD_RE.source, SAME_DIR_MD_RE.flags);
+  // Both regexes advance in text order. Only pass 1 can overlap a later
+  // match: the sibling spans appended below are mutually disjoint.
+  const directoryCount = markdownRanges.length;
+  let directory = 0;
   refs = passes[1];
   while ((match = sameDirPattern.exec(stripped)) !== null) {
     const at = match.index;
-    if (markdownRanges.some(([s, e]) => at >= s && at < e)) continue;
+    while (directory < directoryCount && markdownRanges[directory][1] <= at) directory++;
+    if (directory < directoryCount && markdownRanges[directory][0] <= at) continue;
     const name = match[1];
     let target = match[3] ?? match[4];
     if (target.includes('%')) {
