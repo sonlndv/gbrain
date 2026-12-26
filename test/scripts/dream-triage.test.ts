@@ -24,6 +24,20 @@ test('keeps partial failures, backlog, skip reasons and totals without copying r
   expect(JSON.stringify(result)).not.toContain('private');
 });
 
+test('dry-run totals are estimates, not completed embeddings', () => {
+  const result = summarizeDream({ ...report, status: 'ok', phases: [
+    { phase: 'embed', status: 'ok', details: { dryRun: true, embedded: 0, would_embed: 23 } },
+  ] });
+  expect(result).toMatchObject({ dry_run: true, projected_totals: { pages_embedded: 23 } });
+  expect(result.totals).toBeUndefined();
+});
+
+test('a warning cannot be summarized as a successful run', () => {
+  for (const status of ['ok', 'clean']) {
+    expect(() => summarizeDream({ ...report, status, phases: [report.phases[1]] })).toThrow('Invalid dream phase');
+  }
+});
+
 test('a skipped cycle is distinct from a malformed or duplicate phase list', () => {
   expect(summarizeDream({ ...report, status: 'skipped', reason: 'cycle_already_running', phases: [] }))
     .toMatchObject({ status: 'skipped', reason: 'cycle_already_running' });

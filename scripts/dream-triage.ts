@@ -32,13 +32,16 @@ export function summarizeDream(report: unknown) {
   const phases = { ok: [] as string[], warn: [] as string[], fail: [] as string[] };
   const skipped = new Map<string, number>();
   const seen = new Set<string>();
+  let dryRun = false;
   const details: Record<string, Record<string, unknown>> = Object.create(null);
   for (const { phase, status, details: data } of r.phases) {
     if (typeof phase !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(phase) || seen.has(phase)
-      || !['ok', 'warn', 'fail', 'skipped'].includes(status) || (status === 'fail' && ['ok', 'clean'].includes(r.status))) {
+      || !['ok', 'warn', 'fail', 'skipped'].includes(status)
+      || ((status === 'fail' || status === 'warn') && ['ok', 'clean'].includes(r.status))) {
       throw new Error('Invalid dream phase');
     }
     seen.add(phase);
+    if (data?.dryRun === true) dryRun = true;
     if (status === 'skipped') {
       const key = reason(data?.reason);
       skipped.set(key, (skipped.get(key) ?? 0) + 1);
@@ -51,7 +54,8 @@ export function summarizeDream(report: unknown) {
   }
   return {
     timestamp: new Date(r.timestamp).toISOString(), status: r.status, duration_ms: r.duration_ms,
-    reason: r.reason ? reason(r.reason) : undefined, totals: counts(r.totals, totals),
+    reason: r.reason ? reason(r.reason) : undefined,
+    ...(dryRun ? { dry_run: true, projected_totals: counts(r.totals, totals) } : { totals: counts(r.totals, totals) }),
     ok: phases.ok, warn: phases.warn.length ? phases.warn : undefined, fail: phases.fail.length ? phases.fail : undefined,
     skipped: skipped.size ? Object.fromEntries(skipped) : undefined, counts: details,
   };
