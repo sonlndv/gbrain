@@ -10,6 +10,7 @@ import { acquireBootstrapLock } from '../src/core/bootstrap/lock.ts';
 import { readInstallReceipt, writeInstallReceipt } from '../src/core/agent-install/state.ts';
 import { createPgliteBackup, rebaseManagedConfig, restorePgliteBackup } from '../src/core/backup/snapshot.ts';
 import { writeBackupArchive } from '../src/core/backup/archive.ts';
+import * as runtime from '../src/core/backup/runtime-artefacts.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
 import { withCoordinatedWrite } from '../src/core/persistence/context.ts';
@@ -390,21 +391,44 @@ test('interrupted publication preserves private recovery staging and refuses an 
 test('a changing managed file inventory prevents backup publication and preserves the brain', async () => {
   const output = join(temporary, 'changing-files.gbrain-backup');
   const added = join(root, 'memory', 'concurrent-writer.md');
-  const connect = PGLiteEngine.prototype.connect;
-  const probe = spyOn(PGLiteEngine.prototype, 'connect').mockImplementation(async function (this: PGLiteEngine, config) {
-    await connect.call(this, config);
-    const dump = this.db.dumpDataDir.bind(this.db);
-    this.db.dumpDataDir = async (...args) => {
-      const result = await dump(...args);
-      writeFileSync(added, '# A source file added during the database snapshot\n');
-      return result;
-    };
+  // Both dump paths sweep under the writer lock, after the initial inventory.
+  const sweep = runtime.sweepStaleRuntimeArtefacts;
+  const probe = spyOn(runtime, 'sweepStaleRuntimeArtefacts').mockImplementation(async dir => {
+    const result = await sweep(dir);
+    writeFileSync(added, '# A source file added during the database snapshot\n');
+    return result;
   });
   try { await expect(createPgliteBackup({ root, output })).rejects.toMatchObject({ code: 'writers_active' }); }
   finally { probe.mockRestore(); rmSync(added, { force: true }); }
   expect(existsSync(output)).toBe(false);
   expect(await withBrain(root, e => e.executeRaw('SELECT fact FROM facts'))).toContainEqual({ fact: 'unique DB-only durable fact' });
 });
+
+test.if(process.platform === 'linux' && existsSync('/proc/self/fd'))('a slow backup close times out without publishing or releasing the writer early', async () => {
+  const output = join(temporary, 'slow-close.gbrain-backup');
+  const db = join(root, '.gbrain', 'brain.pglite');
+  const gate = Promise.withResolvers<void>();
+  const original = PGLiteEngine.prototype.closeRetainingLock;
+  const close = spyOn(PGLiteEngine.prototype, 'closeRetainingLock').mockImplementation(async function (this: PGLiteEngine) {
+    await gate.promise;
+    return original.call(this);
+  });
+  try {
+    await withEnv({ GBRAIN_PGLITE_CLOSE_TIMEOUT_MS: '1000' }, async () => {
+      await expect(createPgliteBackup({ root, output })).rejects.toMatchObject({ name: 'OperationTimeoutError', ms: 1000 });
+    });
+    expect(existsSync(output)).toBe(false);
+    await expect(acquireLock(db, { timeoutMs: 20 })).rejects.toBeInstanceOf(PgliteBusyError);
+    const setup = await acquireBootstrapLock(root);
+    setup.release();
+  } finally {
+    close.mockRestore();
+    gate.resolve();
+  }
+  const next = await acquireLock(db, { timeoutMs: 3000 });
+  await releaseLock(next);
+  expect(existsSync(output)).toBe(false);
+}, 10_000);
 
 test('PGLite busy failures are typed and preserve the live lock', async () => {
   const dir = join(temporary, 'locked'); const lock = await acquireLock(dir);

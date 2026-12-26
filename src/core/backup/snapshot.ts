@@ -2,15 +2,18 @@
 import { trueUpRequests } from '../persistence/receipt-true-up.ts';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { VERSION } from '../../version.ts';
 import { PGLiteEngine } from '../pglite-engine.ts';
+import { pgliteCloseTimeoutMs } from '../background-work.ts';
+import { withTimeout } from '../timeout.ts';
+import { releaseLock, type LockHandle } from '../pglite-lock.ts';
 import { acquireBootstrapLock } from '../bootstrap/lock.ts';
 import { configDir, type GBrainConfig } from '../config.ts';
 import { LATEST_VERSION } from '../migrate.ts';
 import { backupDumpFailed, sweepStaleRuntimeArtefacts } from './runtime-artefacts.ts';
 import { AgentInstallError, checkedManagedPaths, checkedRoot, confinedPath, privateWrite, readFileConfigState, readInstallReceipt, syncDirectory, type AgentInstallReceipt } from '../agent-install/state.ts';
-import { extractPgliteDump, hashFile, isBackupArchiveFile, readBackupArchive, writeBackupArchive, type ArchiveManifest } from './archive.ts';
+import { extractPgliteDump, hashFile, isBackupArchiveFile, readBackupArchive, writeBackupArchive, writeNodeFsDump, type ArchiveManifest } from './archive.ts';
 import { quarantineRestoredExecution, rebaseRestorePath, relativeBackupPath, type RestoreQuarantine } from './quarantine.ts';
 import { quarantineSharedSkillRestore, validateSharedSkillRestoreMode, type SharedSkillRestore, type SharedSkillRestoreOptions } from '../shared-skills/restore.ts';
 import { isPhysicalRootMetadata } from '../persistence/physical-root-record.ts';
@@ -148,8 +151,13 @@ export async function createPgliteBackup(options: { output: string; root?: strin
     .flatMap(path => walkFiles(root, path)).reduce((sum, path) => sum + lstatSync(confinedPath(root, path)).size, 0));
   if (refusal) throw refusal;
   confinedPath(root, '.gbrain/brain.pglite');
+  if (output.startsWith(resolve(dbPath) + sep)) {
+    throw new AgentInstallError('invalid_backup', 'Choose a backup destination outside the database directory.');
+  }
   const lock = await acquireBootstrapLock(root);
   let work: string | undefined;
+  let closing: Promise<LockHandle> | undefined;
+  let retained: LockHandle | undefined;
   const engine = new PGLiteEngine();
   try {
     work = mkdtempSync(join(dirname(output), '.gbrain-backup-')); chmodSync(work, 0o700);
@@ -174,10 +182,21 @@ export async function createPgliteBackup(options: { output: string; root?: strin
     const inventoryBefore = originals.map(path => ({ path, ...hashFile(confinedPath(root, path)) }));
     // Under the writer lock: a dead serve's IPC socket in the data dir would fail the dump (#5312).
     const sweep = await sweepStaleRuntimeArtefacts(dbPath);
-    const dump = await engine.db.dumpDataDir('none').catch(cause => { throw backupDumpFailed(cause, sweep); });
-    privateWrite(join(work, 'database.tar'), new Uint8Array(await dump.arrayBuffer()));
+    const schemaVersion = Number(await engine.getConfig('version'));
+    const tar = join(work, 'database.tar');
+    // An absolute local dataDir selects PGlite's NodeFS. dumpDataDir materializes
+    // the entire cluster before returning a Blob, so streaming that Blob is too late.
+    if (process.platform === 'linux' && existsSync('/proc/self/fd') && engine.db.dataDir === resolve(dbPath)) {
+      closing = engine.closeRetainingLock();
+      retained = await withTimeout(closing, pgliteCloseTimeoutMs(), 'PGLite backup close');
+      try { writeNodeFsDump(resolve(dbPath), tar); }
+      catch (cause) { throw backupDumpFailed(cause, sweep); }
+    } else {
+      const dump = await engine.db.dumpDataDir('none').catch(cause => { throw backupDumpFailed(cause, sweep); });
+      privateWrite(tar, new Uint8Array(await dump.arrayBuffer()));
+    }
     const files = [
-      { path: 'database.tar', file: join(work, 'database.tar') },
+      { path: 'database.tar', file: tar },
       { path: 'config.json', file: join(work, 'config.json') },
       ...inventoryBefore.map(entry => ({ path: `files/${entry.path}`, file: confinedPath(root, entry.path), expected: entry })),
     ];
@@ -187,7 +206,7 @@ export async function createPgliteBackup(options: { output: string; root?: strin
     }
     const metadata: BackupMetadata = {
       kind: 'gbrain-pglite', created_at: new Date().toISOString(), gbrain_version: VERSION,
-      schema_version: Number(await engine.getConfig('version')),
+      schema_version: schemaVersion,
       original_root: root, classification: 'sensitive-full-database-state', sources,
       managed_paths: managedPaths, installation: receipt,
       credential_references: credentialReferences,
@@ -206,7 +225,14 @@ export async function createPgliteBackup(options: { output: string; root?: strin
     const manifest = await writeBackupArchive(output, { ...metadata }, files);
     return { archive: output, manifest };
   } finally {
-    try { await engine.disconnect(); } finally {
+    try {
+      if (retained) await releaseLock(retained);
+      else if (closing) {
+        // A deadline bounds the caller, not the close. Only a successful late
+        // close transfers ownership; a failed close keeps it until process exit.
+        void closing.then(releaseLock, () => {}).catch(error => console.error('[backup] late writer lock release failed:', error));
+      } else await engine.disconnect();
+    } finally {
       try { if (work) rmSync(work, { recursive: true, force: true }); } finally { lock.release(); }
     }
   }
