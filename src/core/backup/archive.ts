@@ -11,6 +11,8 @@ const MAX_MANIFEST = 8 * 1024 * 1024;
 export const BACKUP_ARCHIVE_MAX_BYTES = 8 * 1024 * 1024 * 1024;
 const MAX_BYTES = BACKUP_ARCHIVE_MAX_BYTES;
 const MAX_FILES = 100_000;
+const IO_BLOCK_BYTES = 1024 * 1024;
+const SMALL_HASH_BYTES = 64 * 1024;
 export interface ArchiveEntry { path: string; size: number; sha256: string }
 export interface ArchiveManifest { format_version: 1; entries: ArchiveEntry[]; [key: string]: unknown }
 export interface ArchiveInput { path: string; file: string; expected?: { size: number; sha256: string } }
@@ -26,15 +28,15 @@ export function isBackupArchiveFile(file: string): boolean {
 }
 
 function fail(message: string): never { throw new AgentInstallError('invalid_backup', message); }
-function readExactly(fd: number, length: number, position: number): Buffer {
-  const buffer = Buffer.alloc(length);
+function readExactly(fd: number, buffer: Buffer, position: number, length = buffer.length): Buffer {
   let offset = 0;
   while (offset < length) {
     const n = readSync(fd, buffer, offset, length - offset, position + offset);
     if (n === 0) fail('Truncated backup archive.');
     offset += n;
   }
-  return buffer;
+  // Return only initialized bytes; the rest may still contain a previous block.
+  return length === buffer.length ? buffer : buffer.subarray(0, length);
 }
 function writeAll(fd: number, bytes: Buffer): void {
   let offset = 0;
@@ -42,29 +44,36 @@ function writeAll(fd: number, bytes: Buffer): void {
 }
 
 export function hashFile(file: string): { size: number; sha256: string } {
+  return hashFileWithScratch(file);
+}
+
+function hashFileWithScratch(file: string, scratch?: Buffer): { size: number; sha256: string } {
   assertNoSymlinks(file);
   const fd = openSync(file, 'r');
-  const hash = createHash('sha256');
-  let size = 0;
-  const buffer = Buffer.alloc(1024 * 1024);
   try {
+    const hash = createHash('sha256');
+    let size = 0;
+    let buffer = scratch ?? Buffer.allocUnsafe(SMALL_HASH_BYTES);
     for (;;) {
       const n = readSync(fd, buffer, 0, buffer.length, null);
       if (!n) break;
       size += n;
       if (size > MAX_BYTES) fail('Backup file exceeds the 8 GiB limit.');
-      hash.update(buffer.subarray(0, n));
+      hash.update(n === buffer.length ? buffer : buffer.subarray(0, n));
+      // Size standalone scratch from the bytes already read, without a stat or trusting short reads as EOF.
+      if (buffer.length === SMALL_HASH_BYTES && size >= SMALL_HASH_BYTES) buffer = Buffer.allocUnsafe(IO_BLOCK_BYTES);
     }
+    return { size, sha256: hash.digest('hex') };
   } finally { closeSync(fd); }
-  return { size, sha256: hash.digest('hex') };
 }
 
 /** Publication uses link(2), which refuses an existing target atomically. */
 export async function writeBackupArchive(output: string, metadata: Record<string, unknown>, files: ArchiveInput[]): Promise<ArchiveManifest> {
   assertNoSymlinks(output);
+  const buffer = Buffer.allocUnsafe(IO_BLOCK_BYTES);
   const entries = files.map(input => {
     checkedRelativePath(input.path);
-    const actual = hashFile(input.file);
+    const actual = hashFileWithScratch(input.file, buffer);
     if (input.expected && (actual.size !== input.expected.size || actual.sha256 !== input.expected.sha256)) fail('A file changed after the database snapshot; quiesce writers and retry.');
     return { path: input.path, ...actual };
   });
@@ -78,7 +87,6 @@ export async function writeBackupArchive(output: string, metadata: Record<string
   try {
     await protectNewBackupPath(temporary, 'file');
     writeAll(fd, MAGIC); writeAll(fd, sizeHeader); writeAll(fd, encoded);
-    const buffer = Buffer.alloc(1024 * 1024);
     for (let i = 0; i < files.length; i++) {
       const source = openSync(files[i].file, 'r');
       const hash = createHash('sha256'); let copied = 0;
@@ -88,7 +96,8 @@ export async function writeBackupArchive(output: string, metadata: Record<string
           if (!n) break;
           copied += n;
           if (copied > entries[i].size) fail('A file changed during backup; quiesce writers and retry.');
-          hash.update(buffer.subarray(0, n)); writeAll(fd, buffer.subarray(0, n));
+          const block = n === buffer.length ? buffer : buffer.subarray(0, n);
+          hash.update(block); writeAll(fd, block);
         }
       } finally { closeSync(source); }
       if (copied !== entries[i].size || hash.digest('hex') !== entries[i].sha256) fail('A file changed during backup; quiesce writers and retry.');
@@ -131,11 +140,11 @@ export function readBackupManifest(archive: string): ArchiveManifest {
   assertNoSymlinks(archive);
   const fd = openSync(archive, 'r');
   try {
-    if (!readExactly(fd, MAGIC.length, 0).equals(MAGIC)) fail('Not a GBrain backup archive.');
-    const length = readExactly(fd, 4, MAGIC.length).readUInt32BE();
+    if (!readExactly(fd, Buffer.allocUnsafe(MAGIC.length), 0).equals(MAGIC)) fail('Not a GBrain backup archive.');
+    const length = readExactly(fd, Buffer.allocUnsafe(4), MAGIC.length).readUInt32BE();
     if (length > MAX_MANIFEST) fail('Backup manifest exceeds its size limit.');
     let value: unknown;
-    try { value = JSON.parse(readExactly(fd, length, MAGIC.length + 4).toString('utf8')); }
+    try { value = JSON.parse(readExactly(fd, Buffer.allocUnsafe(length), MAGIC.length + 4).toString('utf8')); }
     catch { fail('Unreadable backup manifest.'); }
     validateManifest(value);
     return value;
@@ -147,16 +156,17 @@ export function readBackupArchive(archive: string, destination: string): Archive
   assertNoSymlinks(archive);
   const fd = openSync(archive, 'r');
   try {
-    if (!readExactly(fd, MAGIC.length, 0).equals(MAGIC)) fail('Not a GBrain backup archive.');
-    const length = readExactly(fd, 4, MAGIC.length).readUInt32BE();
+    if (!readExactly(fd, Buffer.allocUnsafe(MAGIC.length), 0).equals(MAGIC)) fail('Not a GBrain backup archive.');
+    const length = readExactly(fd, Buffer.allocUnsafe(4), MAGIC.length).readUInt32BE();
     if (length > MAX_MANIFEST) fail('Backup manifest exceeds its size limit.');
     let value: unknown;
-    try { value = JSON.parse(readExactly(fd, length, MAGIC.length + 4).toString('utf8')); }
+    try { value = JSON.parse(readExactly(fd, Buffer.allocUnsafe(length), MAGIC.length + 4).toString('utf8')); }
     catch { fail('Unreadable backup manifest.'); }
     validateManifest(value);
     let position = MAGIC.length + 4 + length;
-    const total = position + value.entries.reduce((n, e) => n + e.size, 0);
-    if (total !== fstatSync(fd).size) fail('Backup length does not match its inventory.');
+    const payloadBytes = value.entries.reduce((n, e) => n + e.size, 0);
+    if (position + payloadBytes !== fstatSync(fd).size) fail('Backup length does not match its inventory.');
+    const buffer = Buffer.allocUnsafe(Math.min(payloadBytes, IO_BLOCK_BYTES));
     for (const entry of value.entries) {
       const target = confinedPath(destination, entry.path);
       mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
@@ -165,7 +175,7 @@ export function readBackupArchive(archive: string, destination: string): Archive
       try {
         let left = entry.size;
         while (left) {
-          const block = readExactly(fd, Math.min(left, 1024 * 1024), position);
+          const block = readExactly(fd, buffer, position, Math.min(left, buffer.length));
           writeAll(out, block); hash.update(block); position += block.length; left -= block.length;
         }
         fsyncSync(out);
@@ -185,16 +195,18 @@ export function readBackupArchive(archive: string, destination: string): Archive
  */
 export function extractPgliteDump(file: string, destination: string): void {
   const fd = openSync(file, 'r');
-  const length = fstatSync(fd).size;
-  let offset = 0;
-  const seen = new Set<string>();
-  const paths = new Map<string, { path: string; directory: boolean }>();
   try {
+    const length = fstatSync(fd).size;
+    const buffer = Buffer.allocUnsafe(Math.min(length, IO_BLOCK_BYTES));
+    const header = buffer.subarray(0, 512);
+    let offset = 0;
+    const seen = new Set<string>();
+    const paths = new Map<string, { path: string; directory: boolean }>();
     while (offset + 512 <= length) {
-      const header = readExactly(fd, 512, offset); offset += 512;
+      readExactly(fd, header, offset); offset += 512;
       if (header.every(n => n === 0)) {
         while (offset < length) {
-          const block = readExactly(fd, Math.min(1024 * 1024, length - offset), offset);
+          const block = readExactly(fd, buffer, offset, Math.min(buffer.length, length - offset));
           if (!block.every(n => n === 0)) fail('Data after the PGLite tar terminator.');
           offset += block.length;
         }
@@ -237,7 +249,7 @@ export function extractPgliteDump(file: string, destination: string): void {
         const out = openSync(target, 'wx', 0o600);
         try {
           for (let copied = 0; copied < size;) {
-            const block = readExactly(fd, Math.min(size - copied, 1024 * 1024), offset + copied);
+            const block = readExactly(fd, buffer, offset + copied, Math.min(size - copied, buffer.length));
             writeAll(out, block); copied += block.length;
           }
         } finally { closeSync(out); }
