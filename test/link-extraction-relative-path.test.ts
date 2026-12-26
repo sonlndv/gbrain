@@ -142,6 +142,14 @@ describe('dot-relative sibling links without a directory segment (#4873 class)',
     ]);
   });
 
+  test('interleaved sibling and directory links keep pass order without duplicating relative targets', () => {
+    const body = '[A](a.md)[B](../concepts/b.md)[C](./c.md)[D](../people/d.md)[E](e.md)';
+    expect(extractEntityRefs(body).map(r => [r.slug, r.index])).toEqual([
+      ['concepts/b', body.indexOf('[B]')], ['people/d', body.indexOf('[D]')],
+      ['a', 0], ['c', body.indexOf('[C]')], ['e', body.indexOf('[E]')],
+    ]);
+  });
+
   test('`../dir/x.md` stays a pass-1 ref — the widened sameDir arm does not double-emit', async () => {
     const refs = extractEntityRefs('See [X](../concepts/x.md).');
     expect(refs).toHaveLength(1);
