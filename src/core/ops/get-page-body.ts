@@ -745,7 +745,8 @@ export async function readPartialBody(ctx: OperationContext, input: PartialReadI
   if (req.slice) {
     const budget = await sliceCharBudget(ctx);
     if (req.slice.kind === 'grep') {
-      const sliced = await readGrep(doc.stream(), req.slice.term, req.slice.context, budget, wrap);
+      const input = doc.inline && doc.total <= DEFAULT_INLINE_BODY_BYTES ? doc.inline.bytes : doc.stream();
+      const sliced = await readGrep(input, req.slice.term, req.slice.context, budget, wrap);
       return confirmed({ ...out, ...sliced });
     }
     const { fields, hit, matchCount } = await readSectionWithSpan(

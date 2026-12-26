@@ -240,7 +240,7 @@ export function grepAlternatives(term: string): string[] {
 }
 
 /** The response fields of a grep read: merged blocks of matching paragraphs and their context, capped, with total_matches. */
-export async function readGrep(stream: AsyncIterable<Buffer>, term: string, context: number, budget: number,
+export async function readGrep(stream: AsyncIterable<Buffer> | Buffer, term: string, context: number, budget: number,
   wrap: (text: string) => string): Promise<Record<string, unknown>> {
   const alternatives = grepAlternatives(term);
   const needles = [term.toLowerCase(), ...alternatives];
@@ -304,34 +304,52 @@ export async function readGrep(stream: AsyncIterable<Buffer>, term: string, cont
   let openFence: string | null = null;
   const overlap = needles.reduce((max, n) => Math.max(max, n.length), 0) - 1;
   let previousTail = '';
-  for await (const l of documentLines(stream)) {
-    if (!l.continued) {
+  const visit = (text: string, line: number, continued: boolean) => {
+    if (!continued) {
       previousTail = '';
-      openFence = stepCodeFence(l.text, openFence).open;
+      openFence = stepCodeFence(text, openFence).open;
     }
-    if (!l.continued && !l.text.trim()) {
+    if (!continued && !text.trim()) {
       if (para) close(para);
       para = null;
-      continue;
+      return;
     }
     // A table has no blank lines, so each row is its own record instead of one paragraph (#9104).
-    const row = !l.continued && openFence === null && l.text.trimStart().startsWith('|');
-    if (para && !l.continued && (row || paraIsRow)) {
+    const row = !continued && openFence === null && text.trimStart().startsWith('|');
+    if (para && !continued && (row || paraIsRow)) {
       close(para);
       para = null;
     }
     if (!para) {
-      para = { line_start: l.line, line_end: l.line, text: '', match: false };
+      para = { line_start: line, line_end: line, text: '', match: false };
       paraIsRow = row;
     }
-    const sep = para.text && !l.continued ? '\n' : '';
-    if (para.text.length <= budget) para.text += sep + head(l.text, budget + 1 - para.text.length);
-    para.line_end = l.line;
+    const sep = para.text && !continued ? '\n' : '';
+    if (para.text.length <= budget) para.text += sep + head(text, budget + 1 - para.text.length);
+    para.line_end = line;
     if (!para.match) {
-      const low = previousTail + l.text.toLowerCase();
+      const low = previousTail + text.toLowerCase();
       previousTail = overlap > 0 ? low.slice(-overlap) : '';
       if (needles.some(n => low.includes(n))) para.match = true;
     }
+  };
+  if (Buffer.isBuffer(stream)) {
+    // The inline projection is already in memory. Decode once, not once per
+    // line. A whole-text miss rules out every line; hits still need the
+    // paragraph, table and fence rules above.
+    const text = stream.toString('utf8');
+    const lower = text.toLowerCase();
+    if (needles.some(n => lower.includes(n))) {
+      let line = 1;
+      for (let at = 0; at < text.length;) {
+        const nl = text.indexOf('\n', at);
+        visit(text.slice(at, nl < 0 ? text.length : nl), line++, false);
+        if (nl < 0) break;
+        at = nl + 1;
+      }
+    }
+  } else {
+    for await (const l of documentLines(stream)) visit(l.text, l.line, l.continued);
   }
   if (para) close(para);
   const out = blocks.filter(b => b.match_starts.length)
