@@ -10,6 +10,7 @@ import { acquireBootstrapLock } from '../src/core/bootstrap/lock.ts';
 import { readInstallReceipt, writeInstallReceipt } from '../src/core/agent-install/state.ts';
 import { createPgliteBackup, rebaseManagedConfig, restorePgliteBackup } from '../src/core/backup/snapshot.ts';
 import { writeBackupArchive } from '../src/core/backup/archive.ts';
+import * as runtime from '../src/core/backup/runtime-artefacts.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
 import { withCoordinatedWrite } from '../src/core/persistence/context.ts';
@@ -390,15 +391,12 @@ test('interrupted publication preserves private recovery staging and refuses an 
 test('a changing managed file inventory prevents backup publication and preserves the brain', async () => {
   const output = join(temporary, 'changing-files.gbrain-backup');
   const added = join(root, 'memory', 'concurrent-writer.md');
-  const connect = PGLiteEngine.prototype.connect;
-  const probe = spyOn(PGLiteEngine.prototype, 'connect').mockImplementation(async function (this: PGLiteEngine, config) {
-    await connect.call(this, config);
-    const dump = this.db.dumpDataDir.bind(this.db);
-    this.db.dumpDataDir = async (...args) => {
-      const result = await dump(...args);
-      writeFileSync(added, '# A source file added during the database snapshot\n');
-      return result;
-    };
+  // Both dump paths sweep under the writer lock, after the initial inventory.
+  const sweep = runtime.sweepStaleRuntimeArtefacts;
+  const probe = spyOn(runtime, 'sweepStaleRuntimeArtefacts').mockImplementation(async dir => {
+    const result = await sweep(dir);
+    writeFileSync(added, '# A source file added during the database snapshot\n');
+    return result;
   });
   try { await expect(createPgliteBackup({ root, output })).rejects.toMatchObject({ code: 'writers_active' }); }
   finally { probe.mockRestore(); rmSync(added, { force: true }); }

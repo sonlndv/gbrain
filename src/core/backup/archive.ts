@@ -1,6 +1,6 @@
 /** Private, bounded, streaming backup container. Paths are data, never shell arguments. */
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, fsyncSync, fstatSync, linkSync, mkdirSync, openSync, readSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, constants, fsyncSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { AgentInstallError, assertNoSymlinks, checkedRelativePath, confinedPath, syncDirectory } from '../agent-install/state.ts';
 import { protectNewBackupPath } from './private-path.ts';
@@ -246,4 +246,88 @@ export function extractPgliteDump(file: string, destination: string): void {
     }
     if (offset !== length || !seen.has('PG_VERSION') || !seen.has('global/pg_control')) fail('Incomplete PGLite cluster archive.');
   } finally { closeSync(fd); }
+}
+
+/** Encode exactly the two ustar entry types accepted by extractPgliteDump. */
+function clusterHeader(header: Buffer, path: string, directory: boolean, size: number): void {
+  header.fill(0);
+  const bytes = Buffer.from(path);
+  if (bytes.length <= 100) bytes.copy(header);
+  else {
+    const split = bytes.lastIndexOf(47, 155);
+    if (split < 1 || bytes.length - split - 1 > 100) fail('Cluster path cannot be represented in ustar.');
+    bytes.copy(header, 345, 0, split);
+    bytes.copy(header, 0, split + 1);
+  }
+  header.write(directory ? '0000700' : '0000600', 100);
+  header.write('0000000', 108); header.write('0000000', 116);
+  header.write(size.toString(8).padStart(11, '0'), 124);
+  header.write('00000000000', 136);
+  header.fill(32, 148, 156);
+  header[156] = directory ? 53 : 48;
+  header.write('ustar\0' + '00', 257);
+  const sum = header.reduce((total, byte) => total + byte, 0);
+  header.write(sum.toString(8).padStart(6, '0') + '\0 ', 148);
+}
+
+/**
+ * Linux only, after a clean close with the datastore lock retained. The caller
+ * owns the private staging directory and removes it on every exit. Pin each
+ * parent through procfs so a concurrent rename cannot redirect a child open.
+ */
+export function writeNodeFsDump(root: string, file: string): void {
+  assertNoSymlinks(root);
+  assertNoSymlinks(file);
+  const paths = new Map<string, { path: string; directory: boolean }>();
+  const scratch = Buffer.allocUnsafe(1024 * 1024);
+  const header = Buffer.alloc(512);
+  const end = Buffer.alloc(1024);
+  let total = end.length;
+  const out = openSync(file, 'wx', 0o600);
+  function visit(source: string, path: string): void {
+    const stat = lstatSync(source);
+    const directory = stat.isDirectory();
+    if (!directory && !stat.isFile()) fail('Cannot dump a non-regular cluster entry.');
+    const flags = constants.O_RDONLY | constants.O_NOFOLLOW | (directory ? constants.O_DIRECTORY : constants.O_NONBLOCK);
+    const fd = openSync(source, flags);
+    try {
+      const opened = fstatSync(fd);
+      if (opened.dev !== stat.dev || opened.ino !== stat.ino || opened.ctimeMs !== stat.ctimeMs) fail('Cluster entry changed during backup.');
+      if (path) {
+        checkEntryPath(paths, path, directory);
+        const size = directory ? 0 : stat.size;
+        total += 512 + Math.ceil(size / 512) * 512;
+        if (paths.size > MAX_FILES || total > MAX_BYTES) fail('PGLite dump exceeds the recovery limit.');
+        clusterHeader(header, path, directory, size);
+        writeAll(out, header);
+      }
+      if (directory) {
+        const pinned = `/proc/self/fd/${fd}`;
+        for (const bytes of readdirSync(pinned, { encoding: 'buffer' })) {
+          const name = bytes.toString('utf8');
+          if (!Buffer.from(name).equals(bytes)) fail('Cluster name is not UTF-8.');
+          if (!path && ['.gbrain-lock', '.gbrain-lock.reap-claim', 'postmaster.pid'].includes(name)) continue;
+          visit(`${pinned}/${name}`, path ? `${path}/${name}` : name);
+        }
+      } else {
+        for (let left = stat.size; left > 0;) {
+          const n = readSync(fd, scratch, 0, Math.min(scratch.length, left), null);
+          if (!n) fail('Cluster file truncated during backup.');
+          writeAll(out, scratch.subarray(0, n));
+          left -= n;
+        }
+        if (stat.size % 512) writeAll(out, end.subarray(0, 512 - stat.size % 512));
+      }
+      if (fstatSync(fd).ctimeMs !== stat.ctimeMs) fail('Cluster entry changed during backup.');
+    } finally { closeSync(fd); }
+  }
+  try {
+    visit(root, '');
+    for (const required of ['PG_VERSION', 'global/pg_control']) {
+      const entry = paths.get(required.toLowerCase());
+      if (entry?.path !== required || entry.directory) fail('Incomplete PGLite cluster.');
+    }
+    writeAll(out, end);
+    fsyncSync(out);
+  } finally { closeSync(out); }
 }

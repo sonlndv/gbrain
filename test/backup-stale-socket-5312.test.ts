@@ -129,6 +129,25 @@ beforeAll(async () => {
 
 afterAll(() => { rmSync(temporary, { recursive: true, force: true }); });
 
+test('backup staging cannot become part of its own database dump', async () => {
+  const output = join(dataDir, 'recursive.backup');
+  await expect(createPgliteBackup({ root, output })).rejects.toMatchObject({ code: 'invalid_backup' });
+  expect(existsSync(output)).toBe(false);
+});
+
+test.if(process.platform === 'linux' && existsSync('/proc/self/fd'))('a nested link prevents publication and the retained writer lock is released', async () => {
+  const link = join(dataDir, 'global', 'redirect');
+  const output = nextOutput();
+  symlinkSync(join(temporary, 'outside'), link);
+  try {
+    await expect(createPgliteBackup({ root, output })).rejects.toMatchObject({ code: 'backup_dump_failed' });
+    expect(existsSync(output)).toBe(false);
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+  } finally { unlinkSync(link); }
+  await createPgliteBackup({ root, output });
+  expect(statSync(output).size).toBeGreaterThan(0);
+}, 60_000);
+
 test.if(posix)('a stale gbrain socket from a SIGKILLed holder is removed, the dump succeeds and omitted names the removal', async () => {
   const socket = resolveSocketPathForConfig({ engine: 'pglite', database_path: dataDir }, 'persistence')!;
   expect(socket).toBe(join(dataDir, '.gbrain-persistence.sock'));
